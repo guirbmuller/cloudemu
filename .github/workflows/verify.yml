@@ -1,0 +1,47 @@
+name: Check the subnet DNS label on OCI responses
+on:
+  push:
+    branches: [checks/subnet-domain-2354]
+permissions:
+  contents: read
+jobs:
+  verify:
+    runs-on: ubuntu-latest
+    timeout-minutes: 22
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - name: Apply the patch to b7d64ecf9
+        run: |
+          git init -q source
+          git -C source fetch -q --depth=1 https://github.com/stackshy/cloudemu.git b7d64ecf9d86bd7a30e0561c087abb0665313cea
+          git -C source checkout -q --detach FETCH_HEAD
+          git -C source apply ../change.patch
+      - uses: actions/setup-go@v5
+        with:
+          go-version: '1.25'
+          cache: false
+      - name: Confirm the regression against the base
+        working-directory: source
+        run: |
+          git restore server/oci/vcn/subnet.go server/oci/vcn/vcn.go
+          if go test ./server/oci/vcn -run '^TestSubnetDomainName$' -count=1 > ../baseline.log 2>&1; then
+            echo "The old handler unexpectedly passed"
+            exit 1
+          fi
+          tail -50 ../baseline.log
+          grep -q -- '--- FAIL: TestSubnetDomainName' ../baseline.log
+          git apply --exclude=server/oci/vcn/handler_test.go ../change.patch
+      - name: Check the OCI provider and HTTP responses
+        working-directory: source
+        run: |
+          go test -count=1 ./providers/oci/vcn/... ./server/oci/vcn/...
+          go vet ./providers/oci/vcn/... ./server/oci/vcn/...
+          test -z "$(gofmt -l server/oci/vcn/{handler_test,subnet,vcn}.go)"
+      - name: Check new lint issues
+        working-directory: source
+        run: |
+          curl -fsSL https://github.com/golangci/golangci-lint/releases/download/v2.16.0/golangci-lint-2.16.0-linux-amd64.tar.gz -o ../lint.tar.gz
+          tar xzf ../lint.tar.gz -C .. --strip-components=1 golangci-lint-2.16.0-linux-amd64/golangci-lint
+          ../golangci-lint run --timeout=9m --new-from-rev=HEAD ./server/oci/vcn/...

@@ -1,0 +1,114 @@
+diff --git a/server/oci/vcn/handler_test.go b/server/oci/vcn/handler_test.go
+index 6b9093e..af79763 100644
+--- a/server/oci/vcn/handler_test.go
++++ b/server/oci/vcn/handler_test.go
+@@ -334,6 +334,48 @@ func TestDNSLabelValidation(t *testing.T) {
+ 	})
+ }
+ 
++func TestSubnetDomainName(t *testing.T) {
++	for _, tc := range []struct {
++		name, vcnLabel, subnetLabel, want string
++	}{
++		{"both labels", "vcn1", "sub1", "sub1.vcn1.oraclevcn.com"},
++		{"no subnet label", "vcn1", "", ""},
++		{"no VCN label", "", "sub1", ""},
++	} {
++		t.Run(tc.name, func(t *testing.T) {
++			f := newFixture(t)
++			vcn := f.do(http.MethodPost, "/20160918/vcns", map[string]any{
++				"compartmentId": compartment, "cidrBlock": vcnCIDR, "dnsLabel": tc.vcnLabel,
++			})
++			require.Equal(t, http.StatusOK, vcn.Code, vcn.Body.String())
++
++			created := f.do(http.MethodPost, "/20160918/subnets", map[string]any{
++				"compartmentId": compartment, "vcnId": decode(t, vcn)["id"],
++				"cidrBlock": subnetCIDR, "dnsLabel": tc.subnetLabel,
++			})
++			require.Equal(t, http.StatusOK, created.Code, created.Body.String())
++			subnet := decode(t, created)
++			id, _ := subnet["id"].(string)
++			require.NotEmpty(t, id)
++
++			got := f.do(http.MethodGet, "/20160918/subnets/"+id, nil)
++			require.Equal(t, http.StatusOK, got.Code)
++			list := f.do(http.MethodGet, "/20160918/subnets?compartmentId="+compartment, nil)
++			require.Equal(t, http.StatusOK, list.Code)
++			items := decodeList(t, list)
++			require.Len(t, items, 1)
++
++			for op, body := range map[string]map[string]any{"create": subnet, "get": decode(t, got), "list": items[0]} {
++				if tc.want == "" {
++					assert.NotContains(t, body, "subnetDomainName", op)
++				} else {
++					assert.Equal(t, tc.want, body["subnetDomainName"], op)
++				}
++			}
++		})
++	}
++}
++
+ func TestSubnetOperations(t *testing.T) {
+ 	f := newFixture(t)
+ 	vcnID := f.newVCN()
+diff --git a/server/oci/vcn/subnet.go b/server/oci/vcn/subnet.go
+index 0977c44..7389d88 100644
+--- a/server/oci/vcn/subnet.go
++++ b/server/oci/vcn/subnet.go
+@@ -164,6 +164,25 @@ func (h *Handler) routeTableOf(ctx context.Context, info *netdriver.SubnetInfo)
+ 	return h.extras.Defaults(info.VPCID).RouteTableID
+ }
+ 
++// A subnet has a DNS name only when both it and its VCN have a DNS label.
++func (h *Handler) subnetDomainName(ctx context.Context, vcnID, label string) string {
++	if label == "" {
++		return ""
++	}
++
++	vcn, err := h.extras.GetVCN(ctx, vcnID)
++	if err != nil {
++		return ""
++	}
++
++	parent := domainName(tagOr(vcn.Tags, tagDNSLabel, ""), vcnDomainSuffix)
++	if parent == "" {
++		return ""
++	}
++
++	return domainName(label, parent)
++}
++
+ func (h *Handler) toSubnetResponse(ctx context.Context, info *netdriver.SubnetInfo) subnetResponse {
+ 	label := tagOr(info.Tags, tagDNSLabel, "")
+ 	defaults := h.extras.Defaults(info.VPCID)
+@@ -180,7 +199,7 @@ func (h *Handler) toSubnetResponse(ctx context.Context, info *netdriver.SubnetIn
+ 		CIDRBlock:              info.CIDRBlock,
+ 		DisplayName:            tagOr(info.Tags, tagDisplayName, ""),
+ 		DNSLabel:               label,
+-		SubnetDomainName:       domainName(label, "subnet.oraclevcn.com"),
++		SubnetDomainName:       h.subnetDomainName(ctx, info.VPCID, label),
+ 		AvailabilityDomain:     info.AvailabilityZone,
+ 		RouteTableID:           h.routeTableOf(ctx, info),
+ 		SecurityListIDs:        strings.Split(securityLists, ","),
+diff --git a/server/oci/vcn/vcn.go b/server/oci/vcn/vcn.go
+index 2586333..a6e0c8c 100644
+--- a/server/oci/vcn/vcn.go
++++ b/server/oci/vcn/vcn.go
+@@ -9,6 +9,8 @@ import (
+ 	netdriver "github.com/stackshy/cloudemu/v2/services/networking/driver"
+ )
+ 
++const vcnDomainSuffix = "oraclevcn.com"
++
+ // serveVCN routes the VCN collection and the actions on a single VCN.
+ func (h *Handler) serveVCN(w http.ResponseWriter, r *http.Request, rt route) {
+ 	if rt.Sub == subActions {
+@@ -189,7 +191,7 @@ func (h *Handler) toVCNResponse(info *netdriver.VPCInfo) vcnResponse {
+ 		CIDRBlocks:            blocks,
+ 		DisplayName:           tagOr(info.Tags, tagDisplayName, ""),
+ 		DNSLabel:              label,
+-		VCNDomainName:         domainName(label, "oraclevcn.com"),
++		VCNDomainName:         domainName(label, vcnDomainSuffix),
+ 		DefaultRouteTableID:   defaults.RouteTableID,
+ 		DefaultSecurityListID: defaults.SecurityListID,
+ 		DefaultDHCPOptionsID:  defaults.DHCPOptionsID,
