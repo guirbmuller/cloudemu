@@ -1,0 +1,32 @@
+name: Run full Cloudemu lint on the OCI patch
+on:
+  push:
+    branches: [checks/subnet-lint-2354]
+permissions:
+  contents: read
+jobs:
+  verify:
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - name: Apply the patch to b7d64ecf9
+        run: |
+          git init -q source
+          git -C source fetch -q --depth=1 https://github.com/stackshy/cloudemu.git b7d64ecf9d86bd7a30e0561c087abb0665313cea
+          git -C source checkout -q --detach FETCH_HEAD
+          git -C source apply ../change.patch
+      - uses: actions/setup-go@v5
+        with:
+          go-version-file: source/go.mod
+          cache: false
+      - name: Check lint
+        if: success() || failure()
+        uses: golangci/golangci-lint-action@v8
+        with:
+          version: v2.16.0
+          working-directory: source
+          skip-cache: true
+          args: --timeout=9m ./...
