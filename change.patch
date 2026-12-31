@@ -1,0 +1,233 @@
+diff --git a/docs/coverage/coverage.json b/docs/coverage/coverage.json
+index 4bfe8aa..27f76f9 100644
+--- a/docs/coverage/coverage.json
++++ b/docs/coverage/coverage.json
+@@ -22544,6 +22544,9 @@
+           {
+             "name": "SetVCNDefinedTags"
+           },
++          {
++            "name": "SubnetDomainName"
++          },
+           {
+             "name": "VCNCIDRs"
+           }
+diff --git a/docs/coverage/oci/vcn.md b/docs/coverage/oci/vcn.md
+index d7f876a..6196064 100644
+--- a/docs/coverage/oci/vcn.md
++++ b/docs/coverage/oci/vcn.md
+@@ -136,6 +136,7 @@ OCINetworkDetails are the attributes OCI shows on a resource that its portable
+ - `Scope`
+ - `SetTags`
+ - `SetVCNDefinedTags`
++- `SubnetDomainName`
+ - `VCNCIDRs`
+ 
+ ### OCIRuleReplacer
+diff --git a/providers/oci/vcn/subnet.go b/providers/oci/vcn/subnet.go
+index 7714af9..098ffcc 100644
+--- a/providers/oci/vcn/subnet.go
++++ b/providers/oci/vcn/subnet.go
+@@ -66,6 +66,32 @@ func (m *Mock) CreateSubnet(ctx context.Context, cfg driver.SubnetConfig) (*driv
+ 	return &info, nil
+ }
+ 
++// SubnetDomainName joins a subnet's DNS label with its VCN's domain.
++// A missing resource or label leaves the subnet without a DNS name.
++//
++//cloudemu:nointercept a part of an answer; no OCI operation
++func (m *Mock) SubnetDomainName(subnetID string) string {
++	m.mu.RLock()
++	defer m.mu.RUnlock()
++
++	subnet, ok := m.subnets.Get(subnetID)
++	if !ok {
++		return ""
++	}
++
++	vcn, ok := m.vcns.Get(subnet.VCNID)
++	if !ok {
++		return ""
++	}
++
++	label, parent := subnet.Tags[driver.OCITagDNSLabel], vcn.Tags[driver.OCITagDNSLabel]
++	if label == "" || parent == "" {
++		return ""
++	}
++
++	return label + "." + parent + "." + driver.OCIVCNDomainSuffix
++}
++
+ // validateSubnetCIDR checks containment in any of the VCN's CIDR blocks and
+ // overlap with siblings.
+ func (m *Mock) validateSubnetCIDR(v *vcnData, cidr string) error {
+diff --git a/providers/oci/vcn/vcn_test.go b/providers/oci/vcn/vcn_test.go
+index 30d6bd0..602fe26 100644
+--- a/providers/oci/vcn/vcn_test.go
++++ b/providers/oci/vcn/vcn_test.go
+@@ -402,6 +402,36 @@ func TestDeleteVPCTakesItsDefaultsWithIt(t *testing.T) {
+ 	assert.Empty(t, options)
+ }
+ 
++func TestSubnetDomainName(t *testing.T) {
++	for _, tc := range []struct {
++		name, vcnLabel, subnetLabel, want string
++	}{
++		{"both labels", "vcn1", "sub1", "sub1.vcn1.oraclevcn.com"},
++		{"no subnet label", "vcn1", "", ""},
++		{"no VCN label", "", "sub1", ""},
++		{"neither label", "", "", ""},
++	} {
++		t.Run(tc.name, func(t *testing.T) {
++			m := newMock(t)
++			ctx := context.Background()
++
++			parent, err := m.CreateVPC(ctx, driver.VPCConfig{
++				CIDRBlock: vcnCIDR, Tags: map[string]string{driver.OCITagDNSLabel: tc.vcnLabel},
++			})
++			require.NoError(t, err)
++
++			subnet, err := m.CreateSubnet(ctx, driver.SubnetConfig{
++				VPCID: parent.ID, CIDRBlock: subnetCIDR, Tags: map[string]string{driver.OCITagDNSLabel: tc.subnetLabel},
++			})
++			require.NoError(t, err)
++			assert.Equal(t, tc.want, m.SubnetDomainName(subnet.ID))
++
++			require.NoError(t, m.DeleteSubnet(ctx, subnet.ID))
++			assert.Empty(t, m.SubnetDomainName(subnet.ID))
++		})
++	}
++}
++
+ func TestCreateSubnetValidatesCIDR(t *testing.T) {
+ 	tests := []struct {
+ 		name     string
+diff --git a/server/oci/vcn/handler_test.go b/server/oci/vcn/handler_test.go
+index 6b9093e..af79763 100644
+--- a/server/oci/vcn/handler_test.go
++++ b/server/oci/vcn/handler_test.go
+@@ -334,6 +334,48 @@ func TestDNSLabelValidation(t *testing.T) {
+ 	})
+ }
+ 
++func TestSubnetDomainName(t *testing.T) {
++	for _, tc := range []struct {
++		name, vcnLabel, subnetLabel, want string
++	}{
++		{"both labels", "vcn1", "sub1", "sub1.vcn1.oraclevcn.com"},
++		{"no subnet label", "vcn1", "", ""},
++		{"no VCN label", "", "sub1", ""},
++	} {
++		t.Run(tc.name, func(t *testing.T) {
++			f := newFixture(t)
++			vcn := f.do(http.MethodPost, "/20160918/vcns", map[string]any{
++				"compartmentId": compartment, "cidrBlock": vcnCIDR, "dnsLabel": tc.vcnLabel,
++			})
++			require.Equal(t, http.StatusOK, vcn.Code, vcn.Body.String())
++
++			created := f.do(http.MethodPost, "/20160918/subnets", map[string]any{
++				"compartmentId": compartment, "vcnId": decode(t, vcn)["id"],
++				"cidrBlock": subnetCIDR, "dnsLabel": tc.subnetLabel,
++			})
++			require.Equal(t, http.StatusOK, created.Code, created.Body.String())
++			subnet := decode(t, created)
++			id, _ := subnet["id"].(string)
++			require.NotEmpty(t, id)
++
++			got := f.do(http.MethodGet, "/20160918/subnets/"+id, nil)
++			require.Equal(t, http.StatusOK, got.Code)
++			list := f.do(http.MethodGet, "/20160918/subnets?compartmentId="+compartment, nil)
++			require.Equal(t, http.StatusOK, list.Code)
++			items := decodeList(t, list)
++			require.Len(t, items, 1)
++
++			for op, body := range map[string]map[string]any{"create": subnet, "get": decode(t, got), "list": items[0]} {
++				if tc.want == "" {
++					assert.NotContains(t, body, "subnetDomainName", op)
++				} else {
++					assert.Equal(t, tc.want, body["subnetDomainName"], op)
++				}
++			}
++		})
++	}
++}
++
+ func TestSubnetOperations(t *testing.T) {
+ 	f := newFixture(t)
+ 	vcnID := f.newVCN()
+diff --git a/server/oci/vcn/subnet.go b/server/oci/vcn/subnet.go
+index 0977c44..8bdc866 100644
+--- a/server/oci/vcn/subnet.go
++++ b/server/oci/vcn/subnet.go
+@@ -180,7 +180,7 @@ func (h *Handler) toSubnetResponse(ctx context.Context, info *netdriver.SubnetIn
+ 		CIDRBlock:              info.CIDRBlock,
+ 		DisplayName:            tagOr(info.Tags, tagDisplayName, ""),
+ 		DNSLabel:               label,
+-		SubnetDomainName:       domainName(label, "subnet.oraclevcn.com"),
++		SubnetDomainName:       h.extras.SubnetDomainName(info.ID),
+ 		AvailabilityDomain:     info.AvailabilityZone,
+ 		RouteTableID:           h.routeTableOf(ctx, info),
+ 		SecurityListIDs:        strings.Split(securityLists, ","),
+diff --git a/server/oci/vcn/vcn.go b/server/oci/vcn/vcn.go
+index 2586333..22c3b33 100644
+--- a/server/oci/vcn/vcn.go
++++ b/server/oci/vcn/vcn.go
+@@ -189,7 +189,7 @@ func (h *Handler) toVCNResponse(info *netdriver.VPCInfo) vcnResponse {
+ 		CIDRBlocks:            blocks,
+ 		DisplayName:           tagOr(info.Tags, tagDisplayName, ""),
+ 		DNSLabel:              label,
+-		VCNDomainName:         domainName(label, "oraclevcn.com"),
++		VCNDomainName:         domainName(label, netdriver.OCIVCNDomainSuffix),
+ 		DefaultRouteTableID:   defaults.RouteTableID,
+ 		DefaultSecurityListID: defaults.SecurityListID,
+ 		DefaultDHCPOptionsID:  defaults.DHCPOptionsID,
+diff --git a/server/oci/vcn_sdk_test.go b/server/oci/vcn_sdk_test.go
+index 4d0387b..757feeb 100644
+--- a/server/oci/vcn_sdk_test.go
++++ b/server/oci/vcn_sdk_test.go
+@@ -147,6 +147,8 @@ func TestVCNSDKSubnetRoundTrip(t *testing.T) {
+ 	vcn := n.vcn(t, "10.0.0.0/16")
+ 
+ 	subnet := n.subnet(t, vcn.Id, "10.0.1.0/24")
++	domain := common.String("sdksub.sdkvcn.oraclevcn.com")
++	assert.Equal(t, domain, subnet.SubnetDomainName)
+ 	assert.Equal(t, *vcn.Id, *subnet.VcnId)
+ 	assert.Equal(t, "10.0.1.0/24", *subnet.CidrBlock)
+ 	assert.Equal(t, "10.0.1.1", *subnet.VirtualRouterIp)
+@@ -166,12 +168,14 @@ func TestVCNSDKSubnetRoundTrip(t *testing.T) {
+ 	got, err := n.GetSubnet(ctx, core.GetSubnetRequest{SubnetId: subnet.Id, RequestMetadata: sdkMeta})
+ 	require.NoError(t, err)
+ 	assert.Equal(t, "renamed", *got.DisplayName)
++	assert.Equal(t, domain, got.SubnetDomainName)
+ 
+ 	listed, err := n.ListSubnets(ctx, core.ListSubnetsRequest{
+ 		CompartmentId: n.compartment, VcnId: vcn.Id, RequestMetadata: sdkMeta,
+ 	})
+ 	require.NoError(t, err)
+ 	require.Len(t, listed.Items, 1)
++	assert.Equal(t, domain, listed.Items[0].SubnetDomainName)
+ 
+ 	_, err = n.DeleteVcn(ctx, core.DeleteVcnRequest{VcnId: vcn.Id, RequestMetadata: sdkMeta})
+ 	svcErr, ok := common.IsServiceError(err)
+diff --git a/services/networking/driver/oci_details.go b/services/networking/driver/oci_details.go
+index 15a7f32..e26bac5 100644
+--- a/services/networking/driver/oci_details.go
++++ b/services/networking/driver/oci_details.go
+@@ -2,6 +2,9 @@ package driver
+ 
+ import "github.com/stackshy/cloudemu/v2/services/scope"
+ 
++// OCIVCNDomainSuffix is the DNS suffix shared by VCNs and their subnets.
++const OCIVCNDomainSuffix = "oraclevcn.com"
++
+ // OCINetworkDetails are the attributes OCI shows on a resource that its portable
+ // type has no field for, and the tags every update carries. The server uses them
+ // as parts of an answer or an update.
+@@ -10,6 +13,7 @@ type OCINetworkDetails interface {
+ 	Created(id string) string
+ 	Defaults(vcnID string) OCIDefaultResources
+ 	VCNCIDRs(vcnID string) []string
++	SubnetDomainName(subnetID string) string
+ 	SetTags(id string, tags map[string]string) error
+ 	SetVCNDefinedTags(id string, tags map[string]map[string]string) error
+ }

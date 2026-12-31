@@ -1,0 +1,39 @@
+name: Test the VCN provider and Oracle SDK against the subnet change
+on:
+  push:
+    branches: [checks/subnet-review-2354]
+permissions:
+  contents: read
+jobs:
+  verify:
+    runs-on: ubuntu-latest
+    timeout-minutes: 22
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - name: Apply the patch to b7d64ecf9
+        run: |
+          git init -q source
+          git -C source fetch -q --depth=1 https://github.com/stackshy/cloudemu.git b7d64ecf9d86bd7a30e0561c087abb0665313cea
+          git -C source checkout -q --detach FETCH_HEAD
+          git -C source apply ../change.patch
+      - uses: actions/setup-go@v5
+        with:
+          go-version-file: source/go.mod
+          cache: false
+      - name: Check OCI networking and run SDK round trips
+        working-directory: source
+        run: |
+          go test -count=1 ./providers/oci/vcn/... ./server/oci/vcn/... ./services/networking/driver
+          go vet ./providers/oci/vcn/... ./server/oci/vcn/... ./services/networking/driver
+          go test -count=1 -run '^TestVCNSDK(Subnet)?RoundTrip$' ./server/oci
+          git diff --check
+          test -z "$(gofmt -l $(git diff --name-only HEAD -- '*.go'))"
+      - name: Lint the modified Go packages against the base
+        uses: golangci/golangci-lint-action@v8
+        with:
+          version: v2.16.0
+          working-directory: source
+          skip-cache: true
+          args: --timeout=9m --new-from-rev=HEAD ./server/oci ./server/oci/vcn/... ./providers/oci/vcn/... ./services/networking/driver
