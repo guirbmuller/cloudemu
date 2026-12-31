@@ -1,0 +1,46 @@
+name: Compare OCI subnet lint with the original tree
+on:
+  push:
+    branches: [checks/subnet-compare-2354]
+permissions:
+  contents: read
+jobs:
+  verify:
+    runs-on: ubuntu-latest
+    timeout-minutes: 26
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - name: Apply the patch to b7d64ecf9
+        run: |
+          git init -q source
+          git -C source fetch -q --depth=1 https://github.com/stackshy/cloudemu.git b7d64ecf9d86bd7a30e0561c087abb0665313cea
+          git -C source checkout -q --detach FETCH_HEAD
+          git -C source apply ../change.patch
+      - uses: actions/setup-go@v5
+        with:
+          go-version-file: source/go.mod
+          cache: false
+      - name: Lint changes against development as in upstream CI
+        uses: golangci/golangci-lint-action@v8
+        with:
+          version: v2.16.0
+          working-directory: source
+          skip-cache: true
+          args: --timeout=20m --new-from-rev=b7d64ecf9d86bd7a30e0561c087abb0665313cea ./...
+      - name: Compare the full lint output on the original and patched code
+        working-directory: source
+        run: |
+          lint="$(find "$HOME" -name golangci-lint -type f -perm -u+x -print -quit)"
+          test -x "$lint"
+          check_all() {
+            "$lint" run --timeout=9m --show-stats=false --output.text.colors=false --output.text.print-issued-lines=false ./... > "$1" || test $? -eq 1
+            sort -o "$1" "$1"
+            wc -l "$1"
+            grep -F -e 'server/oci/vcn/subnet.go:' -e 'server/oci/vcn/vcn.go:' -e 'server/oci/vcn/handler_test.go:' "$1" || true
+          }
+          check_all ../patched.txt
+          git apply --reverse ../change.patch
+          check_all ../original.txt
+          diff -u ../original.txt ../patched.txt
