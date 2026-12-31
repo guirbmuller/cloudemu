@@ -1,0 +1,31 @@
+name: Test OCI VCN restore modes separately
+on:
+  push:
+    branches: [checks/subnet-state-2354]
+permissions:
+  contents: read
+jobs:
+  verify:
+    runs-on: ubuntu-latest
+    timeout-minutes: 26
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - name: Apply the patch to b7d64ecf9
+        run: |
+          git init -q source
+          git -C source fetch -q --depth=1 https://github.com/stackshy/cloudemu.git b7d64ecf9d86bd7a30e0561c087abb0665313cea
+          git -C source checkout -q --detach FETCH_HEAD
+          git -C source apply ../change.patch
+      - uses: actions/setup-go@v5
+        with:
+          go-version-file: source/go.mod
+          cache: false
+      - name: Check the CLI state round trips for OCI VCN and handler tests
+        working-directory: source
+        run: |
+          go test -count=1 -timeout 18m -v -run '^TestServeStateRoundTrip$//^oci$/^vcn$' ./cmd/cloudemu | tee ../roundtrips.txt
+          grep -E -- '--- PASS: TestServeStateRoundTrip/[^/]+/oci/vcn' ../roundtrips.txt
+          grep -E '^ok[[:space:]]' ../roundtrips.txt
+          go test -count=1 ./providers/oci/vcn/... ./server/oci/vcn/...
